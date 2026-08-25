@@ -138,10 +138,27 @@ def _register_blueprints(app: Flask) -> None:
     from app.blueprints.transactions import bp as transactions_bp
     app.register_blueprint(transactions_bp)
 
+    # Meetings — governance sessions, attendance, minutes
+    from app.blueprints.meetings import bp as meetings_bp
+    app.register_blueprint(meetings_bp)
+
+    # Loans — application, approval, disbursement, repayments, portfolio
+    from app.blueprints.loans import bp as loans_bp
+    app.register_blueprint(loans_bp)
+
+    # Fines — penalty assessment, payment, waiver
+    from app.blueprints.fines import bp as fines_bp
+    app.register_blueprint(fines_bp)
+
+    # Social Fund — welfare levy contributions, claims, disbursements, reserves
+    from app.blueprints.social_fund import bp as social_fund_bp
+    app.register_blueprint(social_fund_bp)
+
+    # Share-Out — end-of-cycle dividend preview, execution, and liability netting
+    from app.blueprints.share_out import bp as share_out_bp
+    app.register_blueprint(share_out_bp)
+
     # Future blueprints (uncomment as they are built):
-    # from app.blueprints.meetings     import bp as meetings_bp
-    # from app.blueprints.loans        import bp as loans_bp
-    # from app.blueprints.social_fund  import bp as social_fund_bp
     # from app.blueprints.reports      import bp as reports_bp
     # from app.blueprints.notifications import bp as notifications_bp
     # from app.blueprints.webhooks     import bp as webhooks_bp

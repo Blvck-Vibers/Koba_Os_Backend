@@ -124,9 +124,21 @@ def _enforce_immutability(session: Session, flush_context: Any, instances: Any =
                 logger.error("WRITE_GUARD: %s", msg)
                 raise OperationNotPermittedError(msg)
         else:
-            # Only listed columns are immutable
+            # Only listed columns are immutable — "write-once" semantics:
+            # A change is only blocked if the column's OLD value was non-null,
+            # meaning it was already set in a prior commit.
+            # This allows an initial NULL → value write (e.g. Meeting.minutes)
+            # while blocking any subsequent mutation (value → different-value).
             blocked_set = set(no_update)
-            violations = changed_columns & blocked_set
+            violations: set[str] = set()
+            for col_key in (changed_columns & blocked_set):
+                col_attr = insp.attrs.get(col_key)
+                if col_attr is not None:
+                    col_hist = col_attr.load_history()
+                    old_val = col_hist.deleted[0] if col_hist.deleted else None
+                    if old_val is not None:
+                        violations.add(col_key)
+
             if violations:
                 cols = ", ".join(sorted(violations))
                 msg = (
