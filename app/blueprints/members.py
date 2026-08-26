@@ -404,3 +404,92 @@ def edit_member(group_id, user_id):
             "is_guarantor": member.is_guarantor,
         }
     }), 200
+
+
+# ---------------------------------------------------------------------------
+# GET /api/groups/<group_id>/members/<user_id>/credit-score
+# ---------------------------------------------------------------------------
+@bp.get("/<uuid:user_id>/credit-score")
+@jwt_required()
+@require_group_access
+def get_member_credit_score(group_id: UUID, user_id: UUID):
+    """
+    GET /api/groups/<group_id>/members/<user_id>/credit-score
+
+    Compute (or re-compute) and return the Blueprint §2.2 Financial Health Score
+    for a specific member:
+
+        S = (0.20 × A) + (0.30 × C) + (0.40 × R) + (0.10 × G)
+
+    Also returns the last 10 historical score snapshots from credit_score_log.
+
+    Access:
+      - The member themselves (self-view)
+      - Any executive (CHAIRPERSON, TREASURER, SECRETARY) in the group
+    """
+    from flask_jwt_extended import get_jwt_identity
+    from app.models.credit_score_log import CreditScoreLog
+    from app.services.credit_score import compute_and_record_credit_score, CreditScoreError
+
+    # Verify target user is an active member of this group
+    target_membership: GroupMember | None = db.session.execute(
+        db.select(GroupMember).filter_by(
+            group_id=group_id,
+            user_id=user_id,
+            is_active=True,
+        )
+    ).scalar_one_or_none()
+
+    if not target_membership:
+        return jsonify({"error": "not_found", "message": "Member not found in this group."}), 404
+
+    # Permission check: self or executive
+    caller_id = UUID(get_jwt_identity())
+    caller_membership: GroupMember | None = db.session.execute(
+        db.select(GroupMember).filter_by(group_id=group_id, user_id=caller_id, is_active=True)
+    ).scalar_one_or_none()
+
+    is_self = caller_id == user_id
+    is_executive = caller_membership and caller_membership.role.value in (
+        "CHAIRPERSON", "TREASURER", "SECRETARY"
+    )
+    if not (is_self or is_executive):
+        return jsonify({
+            "error": "forbidden",
+            "message": "You may only view your own credit score or must be a group executive.",
+        }), 403
+
+    # Compute fresh score and record it
+    try:
+        result = compute_and_record_credit_score(user_id=user_id)
+    except CreditScoreError as exc:
+        return jsonify({"error": "score_error", "message": str(exc)}), 422
+
+    # Fetch last 10 historical scores for this member
+    history_rows = db.session.execute(
+        db.select(CreditScoreLog)
+        .filter_by(user_id=user_id)
+        .order_by(CreditScoreLog.calculated_at.desc())
+        .limit(10)
+    ).scalars().all()
+
+    history = [
+        {
+            "score_total":   row.score_total,
+            "sub_score_a":   float(row.sub_score_a),
+            "sub_score_c":   float(row.sub_score_c),
+            "sub_score_r":   float(row.sub_score_r),
+            "sub_score_g":   float(row.sub_score_g),
+            "calculated_at": row.calculated_at.isoformat(),
+        }
+        for row in history_rows
+    ]
+
+    return jsonify({
+        "user_id":       str(user_id),
+        "group_id":      str(group_id),
+        "score_total":   result["score_total"],
+        "sub_scores":    result["sub_scores"],
+        "calculated_at": result["calculated_at"],
+        "history":       history,
+    }), 200

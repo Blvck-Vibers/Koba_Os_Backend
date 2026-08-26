@@ -158,6 +158,10 @@ def _register_blueprints(app: Flask) -> None:
     from app.blueprints.share_out import bp as share_out_bp
     app.register_blueprint(share_out_bp)
 
+    # Analytics — dashboard chart data, time-series, portfolio breakdowns, KPI summary
+    from app.blueprints.analytics import bp as analytics_bp
+    app.register_blueprint(analytics_bp)
+
     # Future blueprints (uncomment as they are built):
     # from app.blueprints.reports      import bp as reports_bp
     # from app.blueprints.notifications import bp as notifications_bp
