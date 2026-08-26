@@ -67,6 +67,7 @@ def _parse_payment_method(raw: str, errors: dict, field: str = "payment_method")
 # ---------------------------------------------------------------------------
 
 @bp.get("/preview")
+@bp.get("/simulation")
 @jwt_required()
 @require_role("CHAIRPERSON", "TREASURER", "SECRETARY")
 def get_share_out_preview(group_id):

@@ -40,6 +40,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import func
 
 from app.extensions import db
+from app.models.fine import Fine, FineStatus, FineType
 from app.models.financial_transaction import FinancialTransaction, TransactionType
 from app.models.group import Group
 from app.models.group_member import GroupMember
@@ -291,12 +292,12 @@ def create_meeting(group_id):
 
 @bp.post("/meetings/<uuid:meeting_id>/attendance")
 @jwt_required()
-@require_role("SECRETARY")
+@require_role("SECRETARY", "CHAIRPERSON")
 def record_attendance(group_id, meeting_id):
     """
     Idempotent bulk roll-call attendance update.
 
-    Role: SECRETARY
+    Role: SECRETARY or CHAIRPERSON
     Body:
         attendance  (list, required) — array of attendance records:
             member_id      (str, required)
@@ -350,31 +351,26 @@ def record_attendance(group_id, meeting_id):
         try:
             member_id = UUID(str(raw_uid))
         except (ValueError, TypeError):
-            item_errors.append({"index": i, "error": "Invalid member_id."})
+            item_errors.append({
+                "index": i,
+                "member_id": raw_uid,
+                "error": "Must be a valid UUID.",
+            })
             continue
 
-        # Validate status
-        raw_status = item.get("status", "").upper()
+        # Validate status enum
+        raw_status = (item.get("status") or "").upper()
         try:
             new_status = AttendanceStatus(raw_status)
         except ValueError:
             item_errors.append({
                 "index": i,
                 "member_id": str(member_id),
-                "error": f"Invalid status '{raw_status}'. Must be one of: {[s.value for s in AttendanceStatus if s != AttendanceStatus.PENDING]}.",
+                "error": f"Invalid status '{raw_status}'. Must be one of: {[e.value for e in AttendanceStatus]}.",
             })
             continue
 
-        # Don't allow setting status back to PENDING via this endpoint
-        if new_status == AttendanceStatus.PENDING:
-            item_errors.append({
-                "index": i,
-                "member_id": str(member_id),
-                "error": "Cannot set status to PENDING via attendance endpoint.",
-            })
-            continue
-
-        # Validate member exists in pre-seeded roster
+        # Check membership in pre-seeded roster
         attendee_row = roster_map.get(member_id)
         if attendee_row is None:
             item_errors.append({
@@ -401,6 +397,32 @@ def record_attendance(group_id, meeting_id):
         attendee_row.excuse_approved_by = recorded_by_id if new_status == AttendanceStatus.EXCUSED else None
         attendee_row.recorded_by = recorded_by_id
         updated_count += 1
+
+        # Auto-create attendance fine for LATE / ABSENT if not already issued
+        from decimal import Decimal
+        if new_status in (AttendanceStatus.LATE, AttendanceStatus.ABSENT):
+            fine_type = FineType.LATE_ARRIVAL if new_status == AttendanceStatus.LATE else FineType.ABSENCE
+            default_amt = Decimal("2000.00") if new_status == AttendanceStatus.LATE else Decimal("5000.00")
+            existing_fine = db.session.execute(
+                db.select(Fine).filter_by(
+                    group_id=group_id,
+                    member_id=member_id,
+                    meeting_id=meeting_id,
+                    fine_type=fine_type,
+                )
+            ).scalar_one_or_none()
+            if not existing_fine:
+                auto_fine = Fine(
+                    group_id=group_id,
+                    member_id=member_id,
+                    meeting_id=meeting_id,
+                    fine_type=fine_type,
+                    amount=default_amt,
+                    reason=f"Automated meeting roll-call fine ({new_status.value})",
+                    status=FineStatus.PENDING,
+                    recorded_by=recorded_by_id,
+                )
+                db.session.add(auto_fine)
 
     if item_errors:
         db.session.rollback()
@@ -429,6 +451,7 @@ def record_attendance(group_id, meeting_id):
 # ---------------------------------------------------------------------------
 
 @bp.patch("/meetings/<uuid:meeting_id>/close")
+@bp.post("/meetings/<uuid:meeting_id>/close")
 @jwt_required()
 @require_role("CHAIRPERSON", "SECRETARY")
 def close_meeting(group_id, meeting_id):
@@ -439,12 +462,6 @@ def close_meeting(group_id, meeting_id):
     Body:
         minutes          (str, required)  — full meeting minutes text
         next_meeting_date (str, optional) — YYYY-MM-DD
-
-    On close:
-        1. All remaining PENDING attendees → auto-promoted to ABSENT.
-        2. quorum_met computed from final attendance counts (60% threshold).
-        3. Meeting.minutes written once — write_guard locks it after commit.
-        4. Pre-check for already-COMPLETED → 409 (safe retry).
     """
     meeting: Meeting | None = db.session.execute(
         db.select(Meeting).filter_by(meeting_id=meeting_id, group_id=group_id)
@@ -504,40 +521,99 @@ def close_meeting(group_id, meeting_id):
             a.recorded_by = recorded_by_id
             promoted += 1
 
-    # --- Compute quorum_met (60% threshold, Phase 1) ---
-    total = meeting.total_expected_members or 0
-    quorum_needed = math.ceil(total * QUORUM_THRESHOLD)
-    present_count = sum(1 for a in attendees if a.status in _QUORUM_STATUSES)
-    quorum_met = present_count >= quorum_needed
+    # --- Compute quorum_met ---
+    total_expected = meeting.total_expected_members or len(attendees)
+    attended_count = sum(1 for a in attendees if a.status in _QUORUM_STATUSES)
+    quorum_met = (attended_count / total_expected >= QUORUM_THRESHOLD) if total_expected > 0 else True
 
-    # --- Close the meeting ---
     now = _utcnow()
     meeting.status = MeetingStatus.COMPLETED
-    meeting.ended_at = now
     meeting.minutes = minutes_text
     meeting.minutes_submitted_at = now
-    meeting.next_meeting_date = next_meeting_date
+    meeting.ended_at = now
     meeting.quorum_met = quorum_met
+    meeting.next_meeting_date = next_meeting_date
     meeting.recorded_by = recorded_by_id
 
-    # Commit — write_guard locks minutes after this flush
     db.session.commit()
 
-    # Re-fetch attendees for fresh summary
+    # Reload attendees for fresh summary
     fresh_rows: list[MeetingAttendee] = db.session.execute(
         db.select(MeetingAttendee).filter_by(meeting_id=meeting_id)
     ).scalars().all()
 
     return jsonify({
         "meeting_id": str(meeting_id),
-        "status": "COMPLETED",
+        "status": meeting.status.value,
+        "minutes": meeting.minutes,
+        "quorum_met": meeting.quorum_met,
+        "attended_count": attended_count,
+        "total_expected": total_expected,
+        "pending_promoted_to_absent": promoted,
         "ended_at": meeting.ended_at.isoformat(),
-        "minutes_submitted_at": meeting.minutes_submitted_at.isoformat(),
-        "minutes_locked": True,
-        "quorum_met": quorum_met,
-        "next_meeting_date": next_meeting_date.isoformat() if next_meeting_date else None,
-        "pending_auto_promoted_to_absent": promoted,
         "attendance_summary": _attendance_summary(fresh_rows),
+    }), 200
+
+
+# ---------------------------------------------------------------------------
+# GET /api/groups/<group_id>/meetings — List Meetings
+# ---------------------------------------------------------------------------
+
+@bp.get("/meetings")
+@jwt_required()
+@require_group_access
+def list_meetings(group_id):
+    """
+    List all meetings scheduled or recorded for this group.
+
+    Role: any active group member.
+    """
+    group = db.session.get(Group, group_id)
+    if not group or not group.is_active:
+        return jsonify({"error": "not_found", "message": "Group not found."}), 404
+
+    meetings = db.session.execute(
+        db.select(Meeting)
+        .filter_by(group_id=group_id)
+        .order_by(Meeting.created_at.desc())
+    ).scalars().all()
+
+    chair_ids = {m.chairperson_id for m in meetings}
+    sec_ids = {m.secretary_id for m in meetings}
+    all_uids = chair_ids | sec_ids
+    user_names = {}
+    if all_uids:
+        users = db.session.execute(
+            db.select(User).where(User.user_id.in_(all_uids))
+        ).scalars().all()
+        user_names = {u.user_id: u.full_name for u in users}
+
+    result = []
+    for m in meetings:
+        mtg_number = _meeting_number(group_id, m.created_at)
+        result.append({
+            "meeting_id": str(m.meeting_id),
+            "meeting_number": mtg_number,
+            "title": m.title,
+            "meeting_type": m.meeting_type.value,
+            "status": m.status.value,
+            "scheduled_date": m.scheduled_date.isoformat(),
+            "scheduled_time": m.scheduled_time,
+            "location": m.location,
+            "chairperson_id": str(m.chairperson_id),
+            "chairperson_name": user_names.get(m.chairperson_id),
+            "secretary_id": str(m.secretary_id),
+            "secretary_name": user_names.get(m.secretary_id),
+            "started_at": m.started_at.isoformat() if m.started_at else None,
+            "ended_at": m.ended_at.isoformat() if m.ended_at else None,
+            "total_expected_members": m.total_expected_members,
+            "quorum_met": m.quorum_met,
+            "next_meeting_date": m.next_meeting_date.isoformat() if m.next_meeting_date else None,
+        })
+
+    return jsonify({
+        "meetings": result,
+        "total": len(result),
     }), 200
 
 

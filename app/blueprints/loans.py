@@ -45,7 +45,11 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import func
 
 from app.extensions import db
-from app.models.financial_transaction import PaymentMethod, TransactionType
+from app.models.financial_transaction import (
+    FinancialTransaction,
+    PaymentMethod,
+    TransactionType,
+)
 from app.models.group import Group, InterestType
 from app.models.group_member import GroupMember
 from app.models.loan import Loan, LoanPurpose, LoanStatus
@@ -214,7 +218,7 @@ def apply_for_loan(group_id):
             principal = None
 
     # purpose
-    raw_purpose = body.get("purpose", "").upper()
+    raw_purpose = (body.get("purpose") or body.get("loan_purpose") or "").upper()
     try:
         purpose = LoanPurpose(raw_purpose)
     except ValueError:
@@ -532,8 +536,9 @@ def disburse_loan(group_id, loan_id):
 # ---------------------------------------------------------------------------
 
 @bp.post("/loans/<uuid:loan_id>/repayments")
+@bp.post("/loans/<uuid:loan_id>/repay")
 @jwt_required()
-@require_role("TREASURER", "SECRETARY")
+@require_role("TREASURER", "SECRETARY", "CHAIRPERSON")
 def record_repayment(group_id, loan_id):
     """
     Record a loan repayment.
@@ -712,10 +717,51 @@ def get_loan_portfolio(group_id):
 
 
 # ---------------------------------------------------------------------------
-# GET /api/groups/<group_id>/loans/<loan_id>  — Detail
+# GET /api/groups/<group_id>/loans/rules
+# ---------------------------------------------------------------------------
+
+@bp.get("/loans/rules")
+@jwt_required()
+@require_group_access
+def get_loan_rules(group_id):
+    """
+    Returns group borrowing rules, maximum loan multiplier, and interest configuration.
+    """
+    group: Group | None = db.session.get(Group, group_id)
+    if not group or not group.is_active:
+        return jsonify({"error": "not_found", "message": "Group not found."}), 404
+
+    latest_tx = db.session.execute(
+        db.select(FinancialTransaction)
+        .filter_by(group_id=group_id)
+        .order_by(FinancialTransaction.created_at.desc(), FinancialTransaction.transaction_id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    cash_balance = latest_tx.running_balance if latest_tx else Decimal("0.00")
+
+    interest_type_val = (
+        group.interest_calculation_type.value
+        if hasattr(group.interest_calculation_type, "value")
+        else str(group.interest_calculation_type or "SIMPLE_INTEREST")
+    )
+
+    return jsonify({
+        "group_id": str(group_id),
+        "loan_multiplier": 3.0,
+        "interest_rate": float(group.interest_rate),
+        "interest_type": interest_type_val,
+        "max_term_months": 12,
+        "share_value": float(group.share_value),
+        "cash_available": float(cash_balance),
+    }), 200
+
+
+# ---------------------------------------------------------------------------
+# GET /api/groups/<group_id>/loans/<loan_id>  — Detail & Schedule
 # ---------------------------------------------------------------------------
 
 @bp.get("/loans/<uuid:loan_id>")
+@bp.get("/loans/<uuid:loan_id>/schedule")
 @jwt_required()
 @require_group_access
 def get_loan_detail(group_id, loan_id):
@@ -758,3 +804,46 @@ def get_loan_detail(group_id, loan_id):
     ]
 
     return jsonify(loan_dict), 200
+
+
+# ---------------------------------------------------------------------------
+# POST /api/groups/<group_id>/loans/<loan_id>/guarantee
+# ---------------------------------------------------------------------------
+
+@bp.post("/loans/<uuid:loan_id>/guarantee")
+@jwt_required()
+@require_group_access
+def guarantee_loan(group_id, loan_id):
+    """
+    Submit or update guarantor pledge / decision.
+    """
+    caller_id = UUID(get_jwt_identity())
+    body = request.get_json(silent=True) or {}
+    decision = str(body.get("decision", "ACCEPTED")).upper()
+
+    guarantor_entry: LoanGuarantor | None = db.session.execute(
+        db.select(LoanGuarantor).filter_by(loan_id=loan_id, guarantor_id=caller_id)
+    ).scalar_one_or_none()
+
+    if not guarantor_entry:
+        guarantor_entry = LoanGuarantor(
+            loan_id=loan_id,
+            guarantor_id=caller_id,
+            status=GuarantorStatus.ACCEPTED if decision == "ACCEPTED" else GuarantorStatus.DECLINED,
+            responded_at=_utcnow(),
+        )
+        db.session.add(guarantor_entry)
+    else:
+        guarantor_entry.status = (
+            GuarantorStatus.ACCEPTED if decision == "ACCEPTED" else GuarantorStatus.DECLINED
+        )
+        guarantor_entry.responded_at = _utcnow()
+
+    db.session.commit()
+
+    return jsonify({
+        "loan_id": str(loan_id),
+        "guarantor_id": str(caller_id),
+        "status": guarantor_entry.status.value,
+        "responded_at": guarantor_entry.responded_at.isoformat() if guarantor_entry.responded_at else None,
+    }), 200

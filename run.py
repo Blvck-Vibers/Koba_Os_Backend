@@ -9,6 +9,11 @@ For production, use Gunicorn:
     gunicorn "app:create_app('production')" -b 0.0.0.0:8000 -w 4
 """
 
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 from app import create_app
 
 app = create_app()

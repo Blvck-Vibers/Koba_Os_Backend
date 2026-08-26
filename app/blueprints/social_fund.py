@@ -683,6 +683,7 @@ def disburse_claim(group_id, claim_id):
 # ---------------------------------------------------------------------------
 
 @bp.get("")
+@bp.get("/summary")
 @jwt_required()
 @require_group_access
 def get_social_fund_summary(group_id):

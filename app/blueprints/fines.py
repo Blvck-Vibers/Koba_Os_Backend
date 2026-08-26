@@ -295,7 +295,7 @@ def issue_fine(group_id):
 
 @bp.post("/fines/<uuid:fine_id>/pay")
 @jwt_required()
-@require_role("TREASURER", "SECRETARY")
+@require_role("TREASURER", "SECRETARY", "CHAIRPERSON")
 def pay_fine(group_id, fine_id):
     """
     Process full payment for an outstanding fine.
@@ -397,7 +397,7 @@ def waive_fine(group_id, fine_id):
     body = request.get_json(silent=True) or {}
     caller_id = UUID(get_jwt_identity())
 
-    waive_reason = (body.get("reason") or "").strip()
+    waive_reason = (body.get("reason") or body.get("waiver_reason") or "").strip()
     if not waive_reason:
         return jsonify({
             "error": "validation_error",

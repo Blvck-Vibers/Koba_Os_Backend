@@ -104,8 +104,9 @@ def _tx_to_dict(tx: FinancialTransaction, user_name: str | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 @bp.post("/transactions/shares")
+@bp.post("/shares/buy")
 @jwt_required()
-@require_role("TREASURER", "SECRETARY")
+@require_role("TREASURER", "SECRETARY", "CHAIRPERSON")
 def purchase_shares(group_id):
     """
     Record a share purchase transaction for a group member.
