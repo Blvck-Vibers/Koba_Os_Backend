@@ -1,4 +1,4 @@
-﻿"""
+"""
 services/credit_score.py — Member Financial Health Score Engine
 ---------------------------------------------------------------
 Implements Blueprint §2.2 credit scoring matrix:
@@ -128,23 +128,6 @@ def _compute_c(user_id: UUID) -> tuple[float, dict[str, Any]]:
         if not group:
             continue
 
-        attended_in_group = db.session.execute(
-            db.select(func.count(MeetingAttendee.attendee_id))
-            .join(
-                db.select(db.text("meetings.meeting_id"))
-                .select_from(db.text("meetings"))
-                .filter(db.text("meetings.group_id = :gid"))
-                .scalar_subquery().alias("grp_meetings"),  # type: ignore
-                MeetingAttendee.meeting_id == db.column("meeting_id"),
-            )
-            .filter(
-                MeetingAttendee.member_id == user_id,
-                MeetingAttendee.status.in_([AttendanceStatus.ATTENDED, AttendanceStatus.LATE]),
-            )
-        ).scalar_one() or 0
-
-        # Simpler: use attended_in_group via raw count filtered by meeting.group_id
-        # using explicit join through Meeting FK
         from app.models.meeting import Meeting
         attended_in_group = db.session.execute(
             db.select(func.count(MeetingAttendee.attendee_id))

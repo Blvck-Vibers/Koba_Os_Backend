@@ -1,4 +1,4 @@
-﻿"""
+"""
 blueprints/analytics.py — Dashboard Analytics & Historical Charts
 -----------------------------------------------------------------
 Provides aggregated time-series and portfolio data for:
@@ -22,7 +22,7 @@ from flask import Blueprint, jsonify
 from flask_jwt_extended import jwt_required
 from sqlalchemy import extract, func
 
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models.financial_transaction import FinancialTransaction, TransactionType
 from app.models.group import Group
 from app.models.group_member import GroupMember
@@ -60,6 +60,7 @@ def _short_month(year: int, month: int) -> str:
 # GET /api/groups/<group_id>/analytics
 # ---------------------------------------------------------------------------
 @bp.get("/<group_id>/analytics")
+@limiter.limit("30 per minute")
 @jwt_required()
 @require_group_access
 def group_analytics(group_id: str):
@@ -184,10 +185,20 @@ def group_analytics(group_id: str):
         })
 
     # KPI summary
+    latest_tx = db.session.execute(
+        db.select(FinancialTransaction.running_balance)
+        .filter_by(group_id=gid)
+        .order_by(FinancialTransaction.created_at.desc(), FinancialTransaction.transaction_id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    cash_balance = latest_tx if latest_tx is not None else Decimal("0.00")
+
     outstanding = db.session.execute(
         db.select(func.coalesce(func.sum(Loan.outstanding_balance), Decimal("0")))
         .filter(Loan.group_id == gid, Loan.status.in_([LoanStatus.ACTIVE, LoanStatus.OVERDUE]))
     ).scalar_one()
+
+    total_pool_capital = float(cash_balance + outstanding)
 
     total_loan_count = db.session.execute(
         db.select(func.count(Loan.loan_id))
@@ -222,7 +233,7 @@ def group_analytics(group_id: str):
         "member_growth": member_growth,
         "loan_portfolio": loan_portfolio,
         "kpi_summary": {
-            "total_pool_capital":   float(group.running_balance or Decimal("0")),
+            "total_pool_capital":   total_pool_capital,
             "outstanding_loans":    float(outstanding),
             "total_active_members": total_members,
             "npl_ratio":            npl_ratio,

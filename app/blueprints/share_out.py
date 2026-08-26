@@ -28,7 +28,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy import func
 
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models.financial_transaction import (
     FinancialTransaction,
     PaymentMethod,
@@ -87,6 +87,7 @@ def get_share_out_preview(group_id):
 # ---------------------------------------------------------------------------
 
 @bp.post("/execute")
+@limiter.limit("5 per minute")
 @jwt_required()
 @require_role("CHAIRPERSON", "TREASURER")
 def run_share_out_execution(group_id):

@@ -265,11 +265,12 @@ def group_summary(group_id):
         npl_ratio = (overdue_loans / active_loans) * Decimal("100.00")
 
     return jsonify({
-        "group_id": str(group_id),
-        "cash_balance": str(cash_balance),
-        "active_loans": str(active_loans),
+        "group_id":              str(group_id),
+        "cash_balance":          str(cash_balance),
+        "cash_available":        str(cash_balance),   # alias for frontend Group.cashAvailable
+        "active_loans":          str(active_loans),
         "total_pool_capital_value": str(total_pool_capital),
-        "npl_ratio": str(npl_ratio.quantize(Decimal("0.01"))),
+        "npl_ratio":             str(npl_ratio.quantize(Decimal("0.01"))),
     }), 200
 
 

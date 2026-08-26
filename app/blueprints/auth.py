@@ -54,7 +54,7 @@ from flask_jwt_extended import (
     jwt_required,
 )
 
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models.user import User
 from app.models.group_member import GroupMember
 
@@ -90,22 +90,41 @@ def _make_tokens(user: User) -> dict:
 
 
 def _user_profile(user: User) -> dict:
-    """Serialize the minimal user object returned on login."""
+    """Serialize the user object returned on login and /me.
+
+    Includes both canonical snake_case keys AND short-form aliases
+    (id, phone, avatar, credit_score) so that frontend TypeScript interfaces
+    map correctly after the api.ts snake->camelCase transformer runs.
+    """
     # Load all active group memberships for client bootstrap
     memberships = db.session.execute(
         db.select(GroupMember).filter_by(user_id=user.user_id, is_active=True)
     ).scalars().all()
 
+    user_id_str = str(user.user_id)
+    primary_membership = memberships[0] if memberships else None
+
     return {
-        "user_id":            str(user.user_id),
-        "phone_number":       user.phone_number,
-        "full_name":          user.full_name,
-        "first_name":         user.first_name,
-        "last_name":          user.last_name,
-        "email":              user.email,
-        "avatar_url":         user.avatar_url,
+        # --- Canonical keys (snake_case -> camelCase via api.ts) ---
+        "user_id":              user_id_str,
+        "phone_number":         user.phone_number,
+        "full_name":            user.full_name,
+        "first_name":           user.first_name,
+        "last_name":            user.last_name,
+        "email":                user.email,
+        "avatar_url":           user.avatar_url,
         "current_credit_score": user.current_credit_score,
-        "is_platform_admin":  user.is_platform_admin,
+        "is_platform_admin":    user.is_platform_admin,
+        "is_active":            user.is_active,
+        # --- Frontend User interface aliases (P1 contract fix) ---
+        # After snake->camelCase: id, phone, avatar, creditScore, role, groupId
+        "id":           user_id_str,
+        "phone":        user.phone_number,
+        "avatar":       user.avatar_url,
+        "credit_score": user.current_credit_score,
+        "role":         primary_membership.role.value if primary_membership else None,
+        "group_id":     str(primary_membership.group_id) if primary_membership else None,
+        # --- Group memberships list for multi-group support ---
         "group_memberships": [
             {
                 "group_id": str(m.group_id),
@@ -134,6 +153,7 @@ def _check_password(plain: str, hashed: str) -> bool:
 # ---------------------------------------------------------------------------
 
 @bp.post("/login")
+@limiter.limit("5 per minute")
 def login():
     """
     Authenticate with phone number + password.
@@ -227,6 +247,7 @@ def login():
 # ---------------------------------------------------------------------------
 
 @bp.post("/request-otp")
+@limiter.limit("3 per minute")
 def request_otp():
     """
     Request a fresh OTP code sent via SMS to the user's phone number.
@@ -265,10 +286,7 @@ def request_otp():
     # TODO Phase 2: trigger Beem SMS gateway
     # beem_client.send_sms(phone_number, f"Your Koba-OS OTP is: {otp_code}")
 
-    logger.info(
-        "AUTH: OTP generated for user %s — [DEV ONLY: %s]",
-        user.user_id, otp_code,  # REMOVE the otp_code from logs in production
-    )
+    logger.info("AUTH: OTP generated for user %s", user.user_id)
     return jsonify({"message": "If that number is registered, an OTP will be sent."}), 200
 
 
@@ -277,6 +295,7 @@ def request_otp():
 # ---------------------------------------------------------------------------
 
 @bp.post("/verify-otp")
+@limiter.limit("5 per minute")
 def verify_otp():
     """
     Verify an OTP code and issue JWT tokens on success.
@@ -349,8 +368,18 @@ def refresh():
     To invalidate a session, the client must discard the refresh token.
     Server-side blocklist (redis) can be added in Phase 2.
     """
+    from uuid import UUID
     identity = get_jwt_identity()
     claims   = get_jwt()
+
+    try:
+        user_uuid = UUID(str(identity))
+    except (ValueError, TypeError):
+        return jsonify({"error": "unauthorized", "message": "Invalid user identity in token."}), 401
+
+    user: User | None = db.session.get(User, user_uuid)
+    if user is None or not user.is_active:
+        return jsonify({"error": "unauthorized", "message": "User not found or account deactivated."}), 401
 
     access_token = create_access_token(
         identity=identity,

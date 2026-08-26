@@ -1,11 +1,9 @@
-"""
-blueprints/health.py — Koba-OS liveness + readiness probe.
-"""
-
+import logging
 from flask import Blueprint, jsonify
 from sqlalchemy import text
 from app.extensions import db
 
+logger = logging.getLogger(__name__)
 bp = Blueprint("health", __name__, url_prefix="/api")
 
 
@@ -20,7 +18,8 @@ def health():
         db.session.execute(text("SELECT 1"))
         db_status = "ok"
     except Exception as exc:
-        db_status = f"error: {exc}"
+        logger.error("Health check DB query failed: %s", exc)
+        db_status = "unreachable"
 
     ok = db_status == "ok"
     return jsonify({

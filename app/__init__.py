@@ -74,15 +74,25 @@ def create_app(env: str | None = None) -> Flask:
     )
     logger.info("Starting Koba-OS backend in '%s' mode.", env)
 
+    from app.extensions import db, migrate, jwt, cors, limiter
+
     # ------------------------------------------------------------------
     # Initialize extensions
     # ------------------------------------------------------------------
     db.init_app(flask_app)
     migrate.init_app(flask_app, db)
     jwt.init_app(flask_app)
+    limiter.init_app(flask_app)
+
+    @limiter.request_filter
+    def _bypass_ratelimit_in_test():
+        from flask import current_app
+        return current_app.config.get("TESTING", False) and not current_app.config.get("RATELIMIT_ENABLED_IN_TESTS", False)
+
+    allowed_origins = flask_app.config.get("CORS_ORIGINS") or ["http://localhost:5173"]
     cors.init_app(
         flask_app,
-        resources={"/api/*": {"origins": flask_app.config.get("CORS_ORIGINS", "*")}},
+        resources={"/api/*": {"origins": allowed_origins}},
         supports_credentials=True,
     )
 
@@ -108,6 +118,12 @@ def create_app(env: str | None = None) -> Flask:
     # Register global error handlers
     # ------------------------------------------------------------------
     _register_error_handlers(flask_app)
+
+    # ------------------------------------------------------------------
+    # Register CLI commands
+    # ------------------------------------------------------------------
+    from cli.seed_db import register_cli
+    register_cli(flask_app)
 
     return flask_app
 
@@ -172,9 +188,22 @@ def _register_blueprints(app: Flask) -> None:
 
 
 def _register_error_handlers(app: Flask) -> None:
-    """Register JSON error responses for common HTTP error codes."""
+    """Register JSON error responses for common HTTP error codes and JWT events."""
     from flask import jsonify
+    from app.extensions import jwt
     from app.utils.write_guard import OperationNotPermittedError
+
+    @jwt.unauthorized_loader
+    def handle_unauthorized(msg):
+        return jsonify({"error": "unauthorized", "message": msg or "Missing or invalid authorization header."}), 401
+
+    @jwt.invalid_token_loader
+    def handle_invalid_token(msg):
+        return jsonify({"error": "invalid_token", "message": msg or "Invalid authorization token."}), 401
+
+    @jwt.expired_token_loader
+    def handle_expired_token(jwt_header, jwt_payload):
+        return jsonify({"error": "token_expired", "message": "The authorization token has expired."}), 401
 
     @app.errorhandler(OperationNotPermittedError)
     def handle_write_guard(err):
@@ -191,6 +220,13 @@ def _register_error_handlers(app: Flask) -> None:
     @app.errorhandler(422)
     def unprocessable(err):
         return jsonify({"error": "unprocessable_entity", "message": str(err)}), 422
+
+    @app.errorhandler(429)
+    def ratelimit_handler(err):
+        return jsonify({
+            "error": "rate_limit_exceeded",
+            "message": "Too many requests. Please wait a minute and try again."
+        }), 429
 
     @app.errorhandler(500)
     def internal_error(err):

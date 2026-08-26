@@ -16,6 +16,7 @@ Never hardcode secrets in this file.
 """
 
 import os
+import sys
 from datetime import timedelta
 
 
@@ -42,9 +43,19 @@ class BaseConfig:
     # ------------------------------------------------------------------
     # CORS
     # ------------------------------------------------------------------
-    CORS_ORIGINS: list = os.environ.get(
-        "CORS_ORIGINS", "http://localhost:5173"
-    ).split(",")
+    CORS_ORIGINS: list[str] = [
+        origin.strip()
+        for origin in os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(",")
+        if origin.strip()
+    ]
+
+    # ------------------------------------------------------------------
+    # Rate Limiting (Flask-Limiter)
+    # ------------------------------------------------------------------
+    RATELIMIT_ENABLED: bool = os.environ.get("RATELIMIT_ENABLED", "true").lower() in ("true", "1", "yes")
+    RATELIMIT_STORAGE_URI: str = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+    RATELIMIT_STRATEGY: str = "moving-window"
+    RATELIMIT_HEADERS_ENABLED: bool = True
 
     # ------------------------------------------------------------------
     # Application
@@ -81,6 +92,9 @@ class TestingConfig(BaseConfig):
 
     SQLALCHEMY_DATABASE_URI: str = "sqlite:///:memory:"
     JWT_ACCESS_TOKEN_EXPIRES: timedelta = timedelta(minutes=5)
+
+    # Disable rate limits during bulk unit test execution (enabled explicitly in security tests)
+    RATELIMIT_ENABLED: bool = False
 
     # Disable CSRF and simplify auth in test context
     WTF_CSRF_ENABLED: bool = False
